@@ -1,0 +1,5 @@
+{
+  "//": "Next sets jsx to 'preserve' because its compiler handles JSX. tsx runs these directly, so the tests need the automatic runtime instead.",
+  "extends": "../tsconfig.json",
+  "compilerOptions": { "jsx": "react-jsx" }
+}

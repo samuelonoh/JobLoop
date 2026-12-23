@@ -1,0 +1,385 @@
+// Job-apply tool. Each account is a tenant: its own profile, loops, matches,
+// applications and outreach, visible to nobody else.
+// Model mirrors LoopCV's shape: Loop -> Match -> Application, plus one Profile.
+//
+// Every tenant-owned model carries `userId` directly rather than reaching it
+// through a relation. It denormalises, but it means scoping is one `where`
+// clause on every model instead of a join that is easy to forget, and the
+// client extension in src/lib/db.ts can enforce it in one place.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  // Neon hands out two connection strings. DATABASE_URL is the pooled one
+  // (…-pooler.…), which is what a serverless app must use: every request can
+  // open a connection and PgBouncer keeps the real count sane.
+  url       = env("DATABASE_URL")
+  // Migrations cannot run through PgBouncer — they need session-level state
+  // it does not forward. DIRECT_URL is the unpooled string, used only by
+  // `prisma migrate`. Locally both can be the same value.
+  directUrl = env("DIRECT_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Accounts
+// ---------------------------------------------------------------------------
+
+model User {
+  id           String   @id @default(cuid())
+  // Stored lowercased; the unique index is what stops two signups racing to
+  // claim the same address.
+  email        String   @unique
+  name         String   @default("")
+  // scrypt, as "scrypt$N$r$p$salt$hash" — see src/lib/password.ts.
+  passwordHash String
+  createdAt    DateTime @default(now())
+
+  // Throttling. Counted per account rather than per IP, because the thing
+  // worth protecting is one password, and an attacker changes IP for free.
+  failedLogins Int       @default(0)
+  lockedUntil  DateTime?
+
+  sessions     Session[]
+  resets       PasswordReset[]
+  profile      Profile?
+  loops        Loop[]
+  matches      Match[]
+  applications Application[]
+  appEvents    ApplicationEvent[]
+  tailorings   Tailoring[]
+  coachMsgs    CoachMessage[]
+  interviews   Interview[]
+  outreaches   Outreach[]
+  companies    Company[]
+  cvs          Cv[]
+}
+
+// A logged-in browser. The cookie holds a random token; only its hash is
+// stored, so a stolen database does not hand over live sessions.
+model Session {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId    String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  // Shown on the account page so a session you do not recognise can be ended.
+  userAgent String   @default("")
+
+  @@index([userId])
+}
+
+// A password-reset link. Hashed like a session, single use, short-lived.
+model PasswordReset {
+  id        String    @id @default(cuid())
+  tokenHash String    @unique
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId    String
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+}
+
+// Your CV + screening answers. One row per account.
+model Profile {
+  // The account owns exactly one, so the owner is the key.
+  user             User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId           String @id
+  fullName         String @default("")
+  email            String @default("")
+  phone            String @default("")
+  cvText           String @default("") // plain-text CV, fed to the matcher
+  // Saved answers to common screening questions, JSON: [{q, a}]
+  answers          String @default("[]")
+  // Companies to skip, one per line (case-insensitive substring match).
+  excludeCompanies String @default("")
+  // An uploaded cover-letter sample — generated covers mirror its tone/structure.
+  coverSample      String @default("")
+  // An uploaded résumé TEMPLATE: the layout every tailored résumé is produced in.
+  // Content still comes only from your résumé; this just defines the arrangement.
+  templateText     String @default("")
+  templateName     String @default("")
+  templateMime     String @default("")
+  templateData     Bytes?
+
+  // Cover-letter template: the layout every generated cover letter follows.
+  coverTemplateText String    @default("")
+  coverTemplateName String    @default("")
+  coverTemplateMime String    @default("")
+  coverTemplateData Bytes?
+  // Freshly-extracted upload text, awaiting the user's review/confirm.
+  cvPending         String    @default("")
+  coverPending      String    @default("")
+  // AI review of the Primary CV (JSON) + quick-access score.
+  cvReview          String    @default("")
+  cvReviewScore     Int       @default(0)
+  cvReviewedAt      DateTime?
+  updatedAt         DateTime  @updatedAt
+}
+
+// A saved search that runs automatically.
+model Loop {
+  id         String  @id @default(cuid())
+  user       User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId     String
+  title      String
+  keywords   String // comma-separated, e.g. "backend engineer, node"
+  location   String  @default("")
+  remoteOnly Boolean @default(true)
+
+  // Advanced filters. Each is optional and empty means "no opinion".
+  // Where a source can apply one natively it does, which is both cheaper and
+  // more accurate than fetching rows only to discard them.
+  excludeWords   String @default("") // comma-separated; drop titles containing any
+  employmentType String @default("") // full-time | part-time | contract | internship
+  seniority      String @default("") // entry | mid | senior | lead
+  minSalary      Int    @default(0) // annual, in the posting's own currency
+  workplace      String @default("") // remote | hybrid | onsite; "" = any
+  postedWithin   Int    @default(0) // days; 0 = any age
+  maxApplicants  Int    @default(0) // 0 = any; LinkedIn can filter "under 10"
+
+  // Which sources this loop searches. Empty = every free source. Paid sources
+  // are named here to opt in, and still only run when asked for by hand.
+  sourcesOn String    @default("") // comma-separated source names
+  minScore  Int       @default(60) // keep matches scoring >= this (0-100)
+  active    Boolean   @default(true)
+  schedule  String    @default("manual") // manual | 6h | 12h | daily
+  createdAt DateTime  @default(now())
+  lastRunAt DateTime?
+
+  // Asked for by hand, and not run yet.
+  //
+  // Scoring a loop is one AI call per job found, sequentially — minutes for a
+  // big search. That cannot happen inside a web request on a host that caps
+  // one at sixty seconds, so pressing Run writes this instead and the worker
+  // picks it up. Cleared when the run finishes.
+  queuedAt   DateTime?
+  // Whether paid sources were asked for on the queued run. A schedule never
+  // spends money; only a button that says so does.
+  queuedPaid Boolean   @default(false)
+  // Why the last run failed, so a loop that is quietly broken says so rather
+  // than just looking like it found nothing.
+  lastError  String    @default("")
+
+  matches   Match[]
+
+  @@index([userId])
+}
+
+// A job found by a loop, scored against your CV.
+model Match {
+  id          String       @id @default(cuid())
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId      String
+  loop        Loop         @relation(fields: [loopId], references: [id], onDelete: Cascade)
+  loopId      String
+  jobUrl      String
+  title       String
+  company     String       @default("")
+  location    String       @default("")
+  source      String       @default("") // which feed it came from
+  description String       @default("")
+  score       Int          @default(0) // 0-100 from Claude
+  reason      String       @default("") // why it matched
+  status      String       @default("new") // new | shortlisted | applied | rejected
+  createdAt   DateTime     @default(now())
+  application Application?
+
+  @@unique([loopId, jobUrl]) // dedupe same job per loop
+  @@index([userId])
+}
+
+// A submitted application for a match.
+model Application {
+  id        String   @id @default(cuid())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId    String
+  match     Match    @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  matchId   String   @unique
+  method    String   @default("manual") // manual | assisted
+  coverText String   @default("") // tailored cover letter
+  cv        Cv?      @relation(fields: [cvId], references: [id], onDelete: SetNull)
+  cvId      String? // which CV variant was used (null = Primary from Profile)
+  appliedAt DateTime @default(now())
+
+  // Where it stands. An application is not a yes/no — it moves through
+  // stages, and most die of silence rather than a rejection, so "ghosted"
+  // is a real outcome and not a missing one.
+  // applied | screening | interview | offer | rejected | ghosted | withdrawn
+  result String @default("applied")
+
+  notes          String    @default("")
+  // When to chase it. Nothing happens automatically; the page surfaces what
+  // is due so silence does not quietly become a lost opportunity.
+  nextActionAt   DateTime?
+  nextAction     String    @default("")
+  // Last time anything happened, so "no reply for 3 weeks" can be told from
+  // "applied this morning" without reading the whole history.
+  lastActivityAt DateTime  @default(now())
+
+  events ApplicationEvent[]
+
+  @@index([userId])
+}
+
+// One line of an application's history. Stage changes, notes and follow-ups
+// all land here, so the record of what happened survives the current stage.
+model ApplicationEvent {
+  id            String      @id @default(cuid())
+  user          User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId        String
+  application   Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  applicationId String
+  kind          String // applied | stage | note | followup
+  detail        String      @default("")
+  at            DateTime    @default(now())
+
+  @@index([applicationId, at])
+  @@index([userId])
+}
+
+// A per-job tailoring: resume + cover letter rewritten for one job description.
+model Tailoring {
+  id             String   @id @default(cuid())
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId         String
+  matchId        String?
+  cvId           String? // which résumé was used as the structural template
+  jobTitle       String   @default("")
+  company        String   @default("")
+  jobDescription String   @default("")
+  resume         String   @default("")
+  cover          String   @default("")
+  tailored       Boolean  @default(true) // false = just an ATS check of the original
+  attempt        Int      @default(1) // bumped each ATS-guided regeneration
+  createdAt      DateTime @default(now())
+
+  @@index([userId])
+}
+
+// AI Career Coach chat (single thread, single-user). Grounded in the user's
+// job-search data at reply time.
+model CoachMessage {
+  id        String   @id @default(cuid())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId    String
+  role      String // user | assistant
+  content   String
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+}
+
+// A mock-interview session for a role (LoopCV AI Mock Interview). Questions are
+// AI-generated; each answer gets AI feedback + a score.
+model Interview {
+  id             String   @id @default(cuid())
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId         String
+  matchId        String?
+  role           String   @default("")
+  company        String   @default("")
+  // The ad itself, kept so feedback can be judged against what the job asks
+  // for rather than against the role title alone.
+  jobDescription String   @default("")
+  questions      String   @default("[]") // JSON [{q, a, feedback, tip, score}]
+  createdAt      DateTime @default(now())
+
+  @@index([userId])
+}
+
+// A recruiter outreach email (LoopCV "Dynamic Emails"). Drafted with AI,
+// sent via your own SMTP — never auto-sent.
+model Outreach {
+  id            String    @id @default(cuid())
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId        String
+  matchId       String? // optional link to the match it's about
+  company       String    @default("")
+  jobTitle      String    @default("")
+  // The employer's own domain. Every address is built from it, so it is kept
+  // rather than re-derived, and stays correctable when the guess was wrong.
+  domain        String    @default("")
+  recipient     String    @default("") // chosen email address
+  recipientName String    @default("")
+  // JSON array of Candidate — address, where it came from, screening result.
+  candidates    String    @default("[]")
+  subject       String    @default("")
+  body          String    @default("")
+  status        String    @default("draft") // draft | sent | replied | bounced
+  createdAt     DateTime  @default(now())
+  sentAt        DateTime?
+
+  // Which reader the note was written for. Changes what it says, so it is
+  // kept — a redraft should not silently become a different kind of email.
+  angle String @default("recruiter")
+
+  // The follow-up, written at the same time as the first note. A week later
+  // the context is gone and it either gets skipped or written badly.
+  followUpSubject String @default("")
+  followUpBody    String @default("")
+  // How many messages have actually gone out. Two is a follow-up; more than
+  // that is pestering somebody.
+  sendCount       Int    @default(0)
+
+  // The CV going with it. Empty src means nothing is attached, which is the
+  // right answer for some readers — see ANGLES in coldmail.ts.
+  attachSrc String @default("") // tailoring | cv | profile
+  attachId  String @default("")
+
+  // Result of checking the chosen address really exists.
+  verifyStatus  String    @default("") // valid | invalid | accept_all | …
+  verifyScore   Int       @default(0)
+  verifiedAt    DateTime?
+  // Which address was checked, so changing your mind invalidates the result
+  // instead of showing a verdict about a different mailbox.
+  verifiedEmail String    @default("")
+
+  // One unanswered email is a coin flip; a single polite follow-up is what
+  // moves it. Same shape as an application's reminder, for the same reason.
+  nextActionAt DateTime?
+  nextAction   String    @default("")
+
+  @@index([userId])
+}
+
+// A target company whose ATS career page we pull jobs from directly
+// (LoopCV-style "hidden career pages"). Public per-company board JSON.
+model Company {
+  id        String    @id @default(cuid())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId    String
+  name      String
+  ats       String // greenhouse | lever
+  slug      String // board token, e.g. "stripe"
+  jobCount  Int? // live board job count; null = unchecked, 0 = bad/empty slug
+  checkedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@unique([userId, ats, slug])
+}
+
+// A CV variant for A/B testing which résumé gets responses.
+model Cv {
+  id           String        @id @default(cuid())
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId       String
+  label        String
+  text         String        @default("")
+  isActive     Boolean       @default(false) // the résumé used for matching + tailoring
+  fileName     String        @default("") // original upload, kept for preview/download
+  fileMime     String        @default("")
+  fileData     Bytes?
+  review       String        @default("") // AI review (JSON)
+  reviewScore  Int           @default(0)
+  reviewedAt   DateTime?
+  createdAt    DateTime      @default(now())
+  applications Application[]
+
+  @@index([userId])
+}

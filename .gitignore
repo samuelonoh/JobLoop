@@ -1,0 +1,37 @@
+# Dependencies
+node_modules/
+
+# Next.js build output
+.next/
+.next-verify/
+.next-e2e/
+out/
+next-env.d.ts
+tsconfig.tsbuildinfo
+
+# Secrets — never commit. .env.example is the template.
+.env
+.env.local
+.env.*.local
+
+# The database holds the CV, applications and contacts. Local only.
+dev.db
+dev.db-journal
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+prisma/dev.db
+prisma/*.db
+
+# Generated / transient
+*.log
+coverage/
+.DS_Store
+.vercel
+
+# Production build used by the tunnel
+.next-prod/
+
+# Vercel
+.vercel/

@@ -1,0 +1,67 @@
+# Run everybody's due and queued loops.
+#
+# This is the worker. It exists because scoring a loop is one AI call per job
+# found, in sequence — minutes for a large search — and the web app is hosted
+# somewhere that caps a request at sixty seconds. Pressing Run in the app
+# writes a row; this picks it up.
+#
+# It needs the same secrets the app does, because it does the same work:
+# reads the database, calls the job boards, calls the model, writes matches.
+# Set them under Settings -> Secrets and variables -> Actions.
+#
+# Free minutes: public repositories are unlimited, private ones get 2000 a
+# month. A run that finds nothing takes a few seconds, so the schedule below
+# is nowhere near either limit.
+
+name: Run loops
+
+on:
+  schedule:
+    # Every fifteen minutes. GitHub does not promise punctuality on a shared
+    # scheduler — a tick can be ten minutes late under load — so "Queued"
+    # in the app means minutes, not seconds, and the app says so.
+    - cron: "*/15 * * * *"
+  # So a run can be forced from the Actions tab without waiting for a tick.
+  workflow_dispatch:
+
+# Two of these must never overlap: both would score the same fresh jobs and
+# pay for it twice. A late tick is dropped rather than queued behind the
+# run already going.
+concurrency:
+  group: run-loops
+  cancel-in-progress: false
+
+jobs:
+  loops:
+    runs-on: ubuntu-latest
+    # A big first run can take a while; a hung one should not burn an hour.
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - run: npm ci
+
+      # The client is generated from the schema at install time, and `npm ci`
+      # does not run postinstall scripts for the local package.
+      - run: npx prisma generate
+
+      - name: Run due and queued loops
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+          LLM_PROVIDER: ${{ secrets.LLM_PROVIDER }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_MODEL: ${{ secrets.CLAUDE_MODEL }}
+          # Optional. Loops run on the free boards without them.
+          ADZUNA_APP_ID: ${{ secrets.ADZUNA_APP_ID }}
+          ADZUNA_APP_KEY: ${{ secrets.ADZUNA_APP_KEY }}
+          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          APIFY_INDEED_TOKEN: ${{ secrets.APIFY_INDEED_TOKEN }}
+        run: npx tsx scripts/run-loops.ts
